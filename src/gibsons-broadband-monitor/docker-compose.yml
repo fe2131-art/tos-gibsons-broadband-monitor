@@ -1,0 +1,146 @@
+# ============================================================
+# Gibson's Broadband Monitor 0.5.2 for TOS 7 (#1009)
+# - Upstream: https://github.com/gibbo1973/gibsons-broadband-monitor
+#   (tag v0.5.2, released 2026-11-29; MIT, see upstream-LICENSE.txt).
+#   NOTE: the scout pool file wrote the repo as gibbo73/..., but
+#   that slug 404s on GitHub. The real upstream is gibbo1973/...
+#   (confirmed via the Hub full_description links + GitHub search).
+# - Image: gibbo73/gibsons-broadband-monitor:0.5.2 on Docker Hub.
+#   Measured via the Hub API on 2026-12-20: amd64 65,709,158 B
+#   sha256:60e4815fcb0648b80c9e3dbe6a35a3a1558616078b5421c8685d2c6b549b2567,
+#   arm64 64,197,189 B
+#   sha256:d77cc9fca6010391bb0153ae3c9cf3e9c9324eef22bb09ce1425316b857394d4;
+#   manifest index sha256:40cba7ad01e4deb6935428d63c768e56c7ef56638a8a441ea4ce53c71609e46f.
+#   The version tag 0.5.2 is pinned; latest is prohibited.
+#   The Hub image is the upstream author's own mirror: the upstream
+#   CI (.github/workflows/dockerhub-publish.yml) mirrors the GHCR
+#   image ghcr.io/gibbo1973/gibsons-broadband-monitor:$VERSION to
+#   Docker Hub without rebuilding.
+# - License: MIT (upstream LICENSE, 1,096 B). Single container, one
+#   published port: web UI on 8765 inside, 19624 on the NAS.
+# - Data: /data holds the SQLite database monitor.sqlite3 (+WAL/SHM)
+#   and the per-instance SECRET_KEY file (secrets/secret_key, 600).
+#   The PDF provider report is generated in memory (BytesIO); the
+#   app writes nothing else to disk (app.py / report.py, v0.5.2).
+# - Non-root: the stock entrypoint (python /opt/monitor/entrypoint.py)
+#   chowns /data + monitor.sqlite3* to uid 10001 (app) and then
+#   setgroups/setgid/setuid before exec'ing waitress, so user
+#   1000:1000 fails with it (EPERM at chown or setuid; bootcheck
+#   phase A reproduces this). This package uses an inline entrypoint
+#   that mirrors the stock order minus the root-only steps (same
+#   bridge pattern as DBackup #950, boot-checked in wave124):
+#   DATA_DIR probe (D18 live-dir fallback) -> mkdir -> persistent
+#   SECRET_KEY generation -> exec waitress-serve with the image's
+#   own CMD arguments. The app itself then runs as uid 1000.
+#   The Unraid template's cap-add (CHOWN/SETUID/SETGID) is NOT
+#   needed with the bypass; no capabilities are added here.
+# - Secrets (F10): no literal secret is baked into this file.
+#   SECRET_KEY is generated once per instance into
+#   /data/secrets/secret_key (mode 600) and read from there.
+#   DASHBOARD_PASSWORD is intentionally left unset: the upstream
+#   default is no login, and a generated password would lock the
+#   user out with no way to learn it. Set it in the UI env before
+#   any remote use; trusted LAN only (disclosed in all 26 langs).
+# - /proc/1/net host mount is intentionally OMITTED: the README
+#   states the dashboard marks host-usage logging unavailable
+#   without it, while speed tests, history, outage tracking and
+#   PDF reports keep working. The host network-usage tab is the
+#   only feature lost. No docker.sock, no privileged, no host net.
+# - External connections (C8, core function, not telemetry): the
+#   speedtest-go binary connects to speedtest.net servers (default
+#   every 60 min + manual runs); connectivity probes GET
+#   https://www.google.com/generate_204 and
+#   https://www.cloudflare.com/cdn-cgi/trace (default every 30 s);
+#   ntfy alerts POST only if ALERT_NTFY_URL is set by the user
+#   (unset here). No telemetry, no update check (app.py grep).
+# - /tmp is intentionally NOT bind-mounted: the image's own /tmp
+#   stays writable for the live-dir fallback even if a TOS /tmp
+#   volume were root-owned in the review lab.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: gibbo73/gibsons-broadband-monitor:0.5.2
+    container_name: __APP_ID__
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      - PORT=8765
+      - DATA_DIR=/data
+      - TZ=UTC
+      - LOG_LEVEL=INFO
+      - SPEED_INTERVAL_MINUTES=60
+      - PROBE_INTERVAL_SECONDS=30
+      - SLOW_DOWNLOAD_MBPS=100
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/data
+    ports:
+      - "19624:8765"
+    # Inline entrypoint (boot-checked runtime text, see
+    # research/terramaster-apps-1009.md section 4).
+    # Runs as uid 1000. Replaces the upstream entrypoint, which
+    # dies as uid 1000 at its first root-only step (chown/setuid).
+    # In this block, $$ is a literal dollar (TOS interpolation).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        #!/bin/sh
+        # Gibson's Broadband Monitor 0.5.2 inline entrypoint.
+        # Mirrors the stock entrypoint order minus the root-only
+        # steps (chown /data + monitor.sqlite3* to 10001, then
+        # setgroups/setgid/setuid): the app itself only needs
+        # mkdir -p /data, which it also does on startup (app.py).
+        set -eu
+        export HOME=/tmp
+        export PORT=8765 TZ=UTC LOG_LEVEL=INFO
+        export SPEED_INTERVAL_MINUTES=60 PROBE_INTERVAL_SECONDS=30
+        export SLOW_DOWNLOAD_MBPS=100
+        cd /opt/monitor
+        # DATA_DIR probe: the review lab creates appdata root-owned
+        # (D18 pattern), so fall back to a live dir under /tmp when
+        # /data is not writable. On a normal install /data is used.
+        if touch /data/.wprobe 2>/dev/null; then
+          rm -f /data/.wprobe
+          DATA_DIR=/data
+        else
+          DATA_DIR=/tmp/gbm-live
+          mkdir -p "$$DATA_DIR"
+          # Take in a readable existing database first, so history
+          # survives the fallback. cp -a copies the source dir mode
+          # too, so re-add write permission right after (HabitTrove
+          # trap: a 555 source would make the live dir read-only).
+          for f in /data/monitor.sqlite3*; do
+            if [ -r "$$f" ] && [ ! -e "$$DATA_DIR/$$(basename "$$f")" ]; then
+              cp -a "$$f" "$$DATA_DIR/"
+            fi
+          done
+          chmod -R u+w "$$DATA_DIR"
+        fi
+        export DATA_DIR
+        mkdir -p "$$DATA_DIR/secrets"
+        # Per-instance SECRET_KEY, generated once and kept in /data.
+        # Upstream default is a fresh random secret per start, which
+        # would drop all sessions on every restart; a persistent
+        # file keeps sessions across restarts.
+        if [ ! -s "$$DATA_DIR/secrets/secret_key" ]; then
+          python -c "import secrets; print(secrets.token_hex(32))" > "$$DATA_DIR/secrets/secret_key"
+          chmod 600 "$$DATA_DIR/secrets/secret_key"
+        fi
+        export SECRET_KEY="$$(cat "$$DATA_DIR/secrets/secret_key")"
+        # Same command the image runs (Dockerfile CMD, v0.5.2).
+        exec waitress-serve --host=0.0.0.0 --port=8765 --threads=6 app.app:app
+    # Healthcheck: mirrors the image HEALTHCHECK (python urllib
+    # GET /health, 40s interval, 15s start-period, 3 retries).
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health',timeout=3).read()\" || exit 1"]
+      interval: 40s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+x-app-meta:
+  web:
+    port: 19624
+    protocol: http
